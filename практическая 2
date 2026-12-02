@@ -1,0 +1,260 @@
+import sys
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+def gauss_solve(a, b):
+    """Решение СЛАУ a*x = b методом Гаусса с выбором главного элемента."""
+    n = len(a)
+    if n == 0:
+        return []
+    m = [list(a[i]) + [float(b[i])] for i in range(n)]
+
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda r: abs(m[r][col]))
+        if abs(m[pivot][col]) < 1e-12:
+            raise ZeroDivisionError("система вырождена или плохо обусловлена")
+        m[col], m[pivot] = m[pivot], m[col]
+        for r in range(col + 1, n):
+            factor = m[r][col] / m[col][col]
+            if factor == 0.0:
+                continue
+            for j in range(col, n + 1):
+                m[r][j] -= factor * m[col][j]
+
+    x = [0.0] * n
+    for i in range(n - 1, -1, -1):
+        s = m[i][n] - sum(m[i][j] * x[j] for j in range(i + 1, n))
+        x[i] = s / m[i][i]
+    return x
+
+def linear_coeffs(xs, ys):
+    """Коэффициенты линейного сплайна: на участке i S(x) = a + b*(x - x_i)."""
+    segs = []
+    for i in range(len(xs) - 1):
+        h = xs[i + 1] - xs[i]
+        b = (ys[i + 1] - ys[i]) / h
+        segs.append({
+            "i": i,
+            "x0": float(xs[i]),
+            "x1": float(xs[i + 1]),
+            "h": h,
+            "a": float(ys[i]),
+            "b": b,
+        })
+    return segs
+
+def natural_system(xs, ys):
+    """СЛАУ для вторых производных M1..M(n-1) при натуральных условиях M0 = Mn = 0."""
+    n = len(xs) - 1
+    h = [xs[i + 1] - xs[i] for i in range(n)]
+    size = n - 1
+    a_mat = [[0.0] * size for _ in range(size)]
+    rhs = [0.0] * size
+    for k in range(size):
+        i = k + 1
+        if k > 0:
+            a_mat[k][k - 1] = h[i - 1]
+        a_mat[k][k] = 2.0 * (h[i - 1] + h[i])
+        if k < size - 1:
+            a_mat[k][k + 1] = h[i]
+        rhs[k] = 6.0 * ((ys[i + 1] - ys[i]) / h[i] - (ys[i] - ys[i - 1]) / h[i - 1])
+    return a_mat, rhs, h
+
+def cubic_coeffs(xs, ys):
+    """Натуральный кубический сплайн: S(x) = a + b*t + c*t^2 + d*t^3, t = x - x_i."""
+    n = len(xs) - 1
+    if n < 1:
+        raise ValueError("нужно минимум две точки")
+
+    if n == 1:
+        h0 = xs[1] - xs[0]
+        seg = {"i": 0, "x0": float(xs[0]), "x1": float(xs[1]), "h": h0,
+               "a": float(ys[0]), "b": (ys[1] - ys[0]) / h0, "c": 0.0, "d": 0.0}
+        return [seg], [0.0, 0.0]
+
+    a_mat, rhs, h = natural_system(xs, ys)
+    mm = [0.0] + gauss_solve(a_mat, rhs) + [0.0]
+
+    segs = []
+    for i in range(n):
+        c = mm[i] / 2.0
+        d = (mm[i + 1] - mm[i]) / (6.0 * h[i])
+        b = (ys[i + 1] - ys[i]) / h[i] - h[i] * (2.0 * mm[i] + mm[i + 1]) / 6.0
+        segs.append({"i": i, "x0": float(xs[i]), "x1": float(xs[i + 1]), "h": h[i],
+                     "a": float(ys[i]), "b": b, "c": c, "d": d})
+    return segs, mm
+
+def find_segment(segs, xv):
+    """Номер участка, которому принадлежит x (None, если x вне промежутка)."""
+    for s in segs:
+        if s["x0"] <= xv <= s["x1"]:
+            return s
+    return None
+
+def _select(segs, xv, extrapolate):
+    seg = find_segment(segs, xv)
+    if seg is not None:
+        return seg
+    if not extrapolate:
+        raise ValueError(f"x = {xv:g} вне области интерполяции "
+                         f"[{segs[0]['x0']:g}; {segs[-1]['x1']:g}]")
+    return segs[0] if xv < segs[0]["x0"] else segs[-1]
+
+def eval_linear(segs, xv, extrapolate=False):
+    s = _select(segs, xv, extrapolate)
+    return s["a"] + s["b"] * (xv - s["x0"])
+
+def eval_cubic(segs, xv, extrapolate=False):
+    s = _select(segs, xv, extrapolate)
+    t = xv - s["x0"]
+    return s["a"] + s["b"] * t + s["c"] * t * t + s["d"] * t ** 3
+
+def cubic_deriv(seg, xv, order=1):
+    """Производная кубического многочлена участка в точке xv."""
+    t = xv - seg["x0"]
+    if order == 1:
+        return seg["b"] + 2.0 * seg["c"] * t + 3.0 * seg["d"] * t * t
+    return 2.0 * seg["c"] + 6.0 * seg["d"] * t
+
+def poly_text(seg):
+    """Строковое представление многочлена участка."""
+    x0 = seg["x0"]
+    return (f"{seg['a']:.6g} + ({seg['b']:.6g})*(x - {x0:g}) "
+            f"+ ({seg['c']:.6g})(x - {x0:g})^2 + ({seg['d']:.6g})(x - {x0:g})^3")
+
+def report_task1(xs, ys):
+    print("===== Задание 1. Линейный сплайн =====")
+    segs = linear_coeffs(xs, ys)
+    print(f"Точек: {len(xs)}; участков интерполяции: {len(segs)}")
+    for s in segs:
+        print(f"  участок {s['i'] + 1}: [{s['x0']:g}; {s['x1']:g}], "
+              f"h = {s['h']:g}, S(x) = {s['a']:g} + ({s['b']:g})*(x - {s['x0']:g})")
+    for xv in (0.5, 2.0, 4.5):
+        print(f"  S({xv:g}) = {eval_linear(segs, xv):.6f}")
+    inner = ", ".join(f"x = {xs[i]:g}" for i in range(1, len(xs) - 1))
+    print(f"  первая производная терпит разрыв во внутренних узлах: {inner}")
+    return segs
+
+def report_task2(xs, ys):
+    print("\n===== Задание 2. Натуральный кубический сплайн =====")
+    n = len(xs) - 1
+    a_mat, rhs, h = natural_system(xs, ys)
+    print(f"Точек: {len(xs)}; кубических многочленов: {n}; "
+          f"неизвестных коэффициентов: {4 * n}")
+    print("Шаги интерполяции: " + ", ".join(f"h{i} = {v:g}" for i, v in enumerate(h)))
+    print("Граничные условия (натуральные): M0 = 0, M" + str(n) + " = 0")
+    print("СЛАУ для внутренних вторых производных:")
+    names = [f"M{i}" for i in range(1, n)]
+    for k in range(len(a_mat)):
+        terms = " + ".join(f"({a_mat[k][j]:g})*{names[j]}"
+                           for j in range(len(a_mat)) if a_mat[k][j])
+        print(f"  {terms} = {rhs[k]:g}")
+
+    segs, mm = cubic_coeffs(xs, ys)
+    print("Вторые производные в узлах: " +
+          ", ".join(f"M{i} = {v:.6f}" for i, v in enumerate(mm)))
+
+    print("Коэффициенты многочленов:")
+    for s in segs:
+        print(f"  участок {s['i'] + 1} [{s['x0']:g}; {s['x1']:g}]: "
+              f"a = {s['a']:.6f}, b = {s['b']:.6f}, c = {s['c']:.6f}, d = {s['d']:.6f}")
+
+    print("Многочлены в виде кусочной функции:")
+    for s in segs:
+        print(f"  S{s['i'] + 1}(x) = {poly_text(s)},  x in [{s['x0']:g}; {s['x1']:g}]")
+
+    for xv in (0.5, 1.5, 2.5):
+        print(f"  S({xv:g}) = {eval_cubic(segs, xv):.6f}")
+
+    print("Проверка непрерывности производных во внутренних узлах:")
+    for i in range(len(segs) - 1):
+        left, right = segs[i], segs[i + 1]
+        node = left["x1"]
+        d1l, d1r = cubic_deriv(left, node, 1), cubic_deriv(right, node, 1)
+        d2l, d2r = cubic_deriv(left, node, 2), cubic_deriv(right, node, 2)
+        print(f"  x = {node:g}: S' слева {d1l:+.6g}, справа {d1r:+.6g}; "
+              f"S'' слева {d2l:+.6g}, справа {d2r:+.6g}")
+    return segs, mm
+
+def compare(segs_lin, segs_cub, xs, xv):
+    """Сравнение сплайнов в точке xv с обработкой выхода за пределы промежутка."""
+    left, right = xs[0], xs[-1]
+    if not (left <= xv <= right):
+        print(f"  x = {xv:g} вне промежутка [{left:g}; {right:g}] — используется экстраполяция")
+    seg = find_segment(segs_cub, xv)
+    if seg is not None:
+        print(f"  x = {xv:g} принадлежит участку {seg['i'] + 1} [{seg['x0']:g}; {seg['x1']:g}]")
+    yl = eval_linear(segs_lin, xv, extrapolate=True)
+    yc = eval_cubic(segs_cub, xv, extrapolate=True)
+    print(f"    линейный S = {yl:.6f}; кубический S = {yc:.6f}; "
+          f"|разность| = {abs(yl - yc):.6f}")
+    return yl, yc
+
+def build_plot(xs, ys, segs_lin, segs_cub, marks=None, filename="splines.png"):
+    grid = np.linspace(xs[0], xs[-1], 500)
+    lin = [eval_linear(segs_lin, float(t), extrapolate=True) for t in grid]
+    cub = [eval_cubic(segs_cub, float(t), extrapolate=True) for t in grid]
+
+    fig, ax = plt.subplots(figsize=(9, 5.5))
+    ax.plot(grid, lin, linewidth=2, label="линейный сплайн")
+    ax.plot(grid, cub, linewidth=2, label="натуральный кубический сплайн")
+    ax.plot(xs, ys, "o", markersize=8, color="black", label="узлы интерполяции")
+    for xi in xs:
+        ax.axvline(xi, color="gray", linewidth=0.5, linestyle="--", alpha=0.4)
+    if marks:
+        for xv in marks:
+            ax.plot(xv, eval_cubic(segs_cub, xv, extrapolate=True), "s",
+                    color="red", markersize=7)
+    ax.set_xlabel("x")
+    ax.set_ylabel("S(x)")
+    ax.set_title("Интерполирование сплайнами: линейный и натуральный кубический")
+    ax.grid(alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(filename, dpi=150)
+    print(f"\nГрафик сохранён в файл {filename}")
+    plt.show()
+
+def main():
+    task1_x = [0.0, 1.0, 3.0, 5.0]
+    task1_y = [2.0, 4.0, 1.0, 7.0]
+
+    xs = [0.0, 1.0, 2.0, 3.0]
+    ys = [1.0, 3.0, 2.0, 4.0]
+
+    args = sys.argv[1:]
+    no_plot = "--no-plot" in args
+    points = []
+    for a in args:
+        if a.startswith("-"):
+            continue
+        points.append(float(a.replace(",", ".")))
+
+    report_task1(task1_x, task1_y)
+
+    segs_cub, _ = report_task2(xs, ys)
+    segs_lin = linear_coeffs(xs, ys)
+
+    print("\n===== Задание 3. Сравнение сплайнов на данных задания 2 =====")
+    if not points:
+        points = [0.5, 1.5, 2.5]
+    for xv in points:
+        compare(segs_lin, segs_cub, xs, xv)
+
+    print("\nВведите x (пустая строка — выход, значения можно через пробел):")
+    while True:
+        try:
+            raw = input("x = ").strip()
+        except EOFError:
+            break
+        if not raw:
+            break
+        for token in raw.replace(",", " ").split():
+            compare(segs_lin, segs_cub, xs, float(token))
+
+    if not no_plot:
+        build_plot(xs, ys, segs_lin, segs_cub, marks=points)
+
+if name == "main":
+    main()
